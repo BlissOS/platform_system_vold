@@ -27,11 +27,13 @@
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <array>
+#include <limits>
 
 #include <linux/kdev_t.h>
 
@@ -1254,11 +1256,11 @@ int VolumeManager::openAppFuseFile(uid_t uid, int mountId, int fileId, int flags
     return android::vold::OpenAppFuseFile(uid, mountId, fileId, flags);
 }
 
-android::status_t android::vold::GetStorageSize(int64_t* storageSize) {
+static android::status_t GetStorageSizeFromFstab(int64_t* storageSize) {
     // Start with the /data mount point from fs_mgr
     auto entry = android::fs_mgr::GetEntryForMountPoint(&fstab_default, DATA_MNT_POINT);
     if (entry == nullptr) {
-        LOG(ERROR) << "No mount point entry for " << DATA_MNT_POINT;
+        LOG(WARNING) << "No mount point entry for " << DATA_MNT_POINT;
         return EINVAL;
     }
 
@@ -1280,11 +1282,11 @@ android::status_t android::vold::GetStorageSize(int64_t* storageSize) {
     // Get the potential /sys/block entry
     std::size_t leaf = dataDevice.rfind('/');
     if (leaf == std::string::npos) {
-        LOG(ERROR) << "data device " << dataDevice << " is not a path";
+        LOG(WARNING) << "data device " << dataDevice << " is not a path";
         return EINVAL;
     }
     if (dataDevice.substr(0, leaf) != "/dev/block") {
-        LOG(ERROR) << "data device " << dataDevice << " is not a block device";
+        LOG(WARNING) << "data device " << dataDevice << " is not a block device";
         return EINVAL;
     }
     std::string sysfs = std::string() + "/sys/block/" + dataDevice.substr(leaf + 1);
@@ -1298,7 +1300,7 @@ android::status_t android::vold::GetStorageSize(int64_t* storageSize) {
     std::string sizeFile;
     for (std::string sysfsDir = sysfs;; sysfsDir = sysfsDir.substr(0, sysfsDir.size() - 1)) {
         if (sysfsDir.back() == '/') {
-            LOG(ERROR) << "Could not find valid block device from " << sysfs;
+            LOG(WARNING) << "Could not find valid block device from " << sysfs;
             return EINVAL;
         }
         sizeFile = sysfsDir + "/size";
@@ -1309,12 +1311,65 @@ android::status_t android::vold::GetStorageSize(int64_t* storageSize) {
 
     // Read the size file and be done
     std::stringstream ssSize(size);
-    ssSize >> *storageSize;
-    if (ssSize.fail()) {
-        LOG(ERROR) << sizeFile << " cannot be read as an integer";
+    int64_t sectors = 0;
+    ssSize >> sectors;
+    if (ssSize.fail() || sectors <= 0 ||
+        sectors > (std::numeric_limits<int64_t>::max() / 512)) {
+        LOG(WARNING) << sizeFile << " cannot be read as a valid integer";
         return EINVAL;
     }
 
-    *storageSize *= 512;
+    *storageSize = sectors * 512;
     return OK;
+}
+
+static android::status_t GetStorageSizeFromMountPoint(int64_t* storageSize) {
+    // Handle bind-mounted /data, loop-backed images, or mknod'd by-name nodes
+    // by querying the backing block device via /sys/dev/block/<major>:<minor>/size.
+    struct stat st;
+    if (stat(DATA_MNT_POINT, &st) == 0) {
+        unsigned int maj = major(st.st_dev);
+        unsigned int min = minor(st.st_dev);
+        if (maj != 0) {
+            std::string sizeFile = StringPrintf("/sys/dev/block/%u:%u/size", maj, min);
+            std::string size;
+            int64_t sectors = 0;
+            if (android::base::ReadFileToString(sizeFile, &size, true) &&
+                android::base::ParseInt(android::base::Trim(size), &sectors) && sectors > 0 &&
+                sectors <= (std::numeric_limits<int64_t>::max() / 512)) {
+                *storageSize = sectors * 512;
+                return OK;
+            }
+        }
+    }
+
+    // Fall back to statvfs for anonymous-dev filesystems (e.g. btrfs, ntfs-3g/FUSE,
+    // tmpfs, virtiofs, 9p) that do not expose a /sys/dev/block entry.
+    struct statvfs sb;
+    if (statvfs(DATA_MNT_POINT, &sb) != 0) {
+        PLOG(ERROR) << "Failed to statvfs " << DATA_MNT_POINT;
+        return EINVAL;
+    }
+
+    uint64_t blocks = static_cast<uint64_t>(sb.f_blocks);
+    uint64_t frsize = sb.f_frsize ? static_cast<uint64_t>(sb.f_frsize)
+                                  : static_cast<uint64_t>(sb.f_bsize);
+    if (blocks == 0 || frsize == 0 ||
+        blocks > (static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) / frsize)) {
+        LOG(ERROR) << "Invalid statvfs size for " << DATA_MNT_POINT << ": blocks=" << blocks
+                   << ", frsize=" << frsize;
+        return EINVAL;
+    }
+
+    *storageSize = static_cast<int64_t>(blocks * frsize);
+    return OK;
+}
+
+android::status_t android::vold::GetStorageSize(int64_t* storageSize) {
+    if (GetStorageSizeFromFstab(storageSize) == OK) {
+        return OK;
+    }
+
+    LOG(INFO) << "Falling back to " << DATA_MNT_POINT << " mount point for storage size";
+    return GetStorageSizeFromMountPoint(storageSize);
 }
